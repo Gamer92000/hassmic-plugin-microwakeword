@@ -1,8 +1,9 @@
-/* A small interpreter for microWakeWord's .tflite models (mww.h): int8 throughout, the thirteen operators its streaming
+/* A small interpreter for microWakeWord's .tflite models (mww.h): int8 throughout, the operators its streaming
  * models are built from (every model of github.com/esphome/micro-wake-word-models, v2 and experiments, 2026-10-07):
  * CONV_2D, DEPTHWISE_CONV_2D, FULLY_CONNECTED, LOGISTIC, QUANTIZE, CONCATENATION, STRIDED_SLICE, SPLIT_V, RESHAPE and
  * the resource variables that hold the stream's past (VAR_HANDLE, READ_VARIABLE, ASSIGN_VARIABLE, CALL_ONCE for their
- * start values).  Arithmetic as TFLite's reference kernels (per-channel requantization with its rounding), so a model
+ * start values), plus ADD and AVERAGE_POOL_2D (both int8), which models trained with residual connections and pooling
+ * use (ESPHome's micro_wake_word supports them too); these two are additions to this fork.  Arithmetic as TFLite's reference kernels (per-channel requantization with its rounding), so a model
  * gives what it gives on ESPHome; LOGISTIC through a table of the float function, as TFLite's optimized kernel (within
  * one step of 1/256 of TFLite Micro's fixed point one).  tests/unit/mww_ref.py holds it to TFLite.
  *
@@ -62,7 +63,7 @@ static int str_get(struct fb *b, size_t t, int f, char *out, size_t cap)
 /* ---------------------------------------------------------------- the model */
 
 enum { T_FLOAT32 = 0, T_INT32 = 2, T_UINT8 = 3, T_INT64 = 4, T_INT8 = 9, T_RESOURCE = 13 };
-enum { OP_CONCAT = 2, OP_CONV = 3, OP_DWCONV = 4, OP_FC = 9, OP_LOGISTIC = 14, OP_RESHAPE = 22, OP_STRIDED_SLICE = 45,
+enum { OP_ADD = 0, OP_AVG_POOL = 1, OP_CONCAT = 2, OP_CONV = 3, OP_DWCONV = 4, OP_FC = 9, OP_LOGISTIC = 14, OP_RESHAPE = 22, OP_STRIDED_SLICE = 45,
        OP_SPLIT_V = 102, OP_QUANTIZE = 114, OP_CALL_ONCE = 129, OP_VAR_HANDLE = 142, OP_READ_VAR = 143, OP_ASSIGN_VAR = 144 };
 enum { ACT_NONE, ACT_RELU, ACT_RELU_N1_TO_1, ACT_RELU6 };
 #define MAX_DIMS 5
@@ -86,6 +87,7 @@ struct tensor {
 struct op {
     int code, nin, nout, in[MAX_IO], out[MAX_IO];
     int padding, stride_w, stride_h, dil_w, dil_h, act, depth_mult, axis, begin_mask, end_mask, shrink_mask, offset, sub;
+    int filt_w, filt_h;             /* AVERAGE_POOL_2D window */
     char var[64];                   /* VAR_HANDLE's shared name */
     int32_t *mult, *shift; int nmult; int32_t act_min, act_max, pad_h, pad_w;
     int8_t lut[256];                /* LOGISTIC / QUANTIZE: the whole int8 input range */
@@ -295,6 +297,37 @@ static int prepare(struct mww_model *m, struct graph *g, struct op *o, char *err
         act_range(o->act, out->scale, out->zp, -128, 127, &o->act_min, &o->act_max);
         return 0;
     }
+    case OP_ADD: {
+        /* elementwise int8 add of two operands (same element count), as TFLite's reference: each input shifted left
+         * 20 and brought to a shared scale (2 x the larger input scale), summed, then requantized to the output */
+        struct tensor *b2;
+        if (o->nin != 2 || o->nout != 1 || !(in = operand(g, o->in[0], T_INT8, 0)) || !(b2 = operand(g, o->in[1], T_INT8, 0)) || !(out = operand(g, o->out[0], T_INT8, 0)))
+            FAIL("add: operands");
+        if (in->count != out->count || b2->count != out->count) FAIL("add: shapes");
+        if (!qok(in) || !qok(b2) || !qok(out) || in->nscales || b2->nscales || out->nscales) FAIL("add: quantization");
+        double tmax = 2.0 * ((double)in->scale > (double)b2->scale ? (double)in->scale : (double)b2->scale);
+        double ma = (double)in->scale / tmax, mb = (double)b2->scale / tmax, mo = tmax / ((double)(1 << 20) * (double)out->scale);
+        if (!isfinite(ma) || !isfinite(mb) || !isfinite(mo)) FAIL("add: scales");
+        if (!(o->mult = malloc(3 * sizeof *o->mult)) || !(o->shift = malloc(3 * sizeof *o->shift))) FAIL("no memory");
+        quantize_multiplier(ma, &o->mult[0], &o->shift[0]);
+        quantize_multiplier(mb, &o->mult[1], &o->shift[1]);
+        quantize_multiplier(mo, &o->mult[2], &o->shift[2]);
+        o->nmult = 3;
+        act_range(o->act, out->scale, out->zp, -128, 127, &o->act_min, &o->act_max);
+        return 0;
+    }
+    case OP_AVG_POOL: {
+        /* int8 average pool, as TFLite's reference: the mean of the window's in-bounds values (rounded half away from
+         * zero), clamped to the output's range; input and output share a scale and zero point, so no requantization */
+        if (o->nin != 1 || o->nout != 1 || !(in = operand(g, o->in[0], T_INT8, 4)) || !(out = operand(g, o->out[0], T_INT8, 4))) FAIL("average pool: operands");
+        if (in->dims[0] != out->dims[0] || in->dims[3] != out->dims[3]) FAIL("average pool: shapes");
+        if (!qok(in) || !qok(out) || in->nscales || out->nscales) FAIL("average pool: quantization");
+        if (o->filt_w < 1 || o->filt_h < 1 || o->stride_w < 1 || o->stride_h < 1 || o->filt_w > 1024 || o->filt_h > 1024) FAIL("average pool: window");
+        int th = (out->dims[1] - 1) * o->stride_h + o->filt_h - in->dims[1], tw = (out->dims[2] - 1) * o->stride_w + o->filt_w - in->dims[2];
+        o->pad_h = o->padding == 0 && th > 0 ? th / 2 : 0; o->pad_w = o->padding == 0 && tw > 0 ? tw / 2 : 0;
+        act_range(o->act, out->scale, out->zp, -128, 127, &o->act_min, &o->act_max);
+        return 0;
+    }
     case OP_LOGISTIC: case OP_QUANTIZE: {
         if (o->nin != 1 || o->nout != 1 || !(in = operand(g, o->in[0], T_INT8, 0)) || !(out = operand(g, o->out[0], -1, 0))
             || (out->type != T_INT8 && out->type != T_UINT8) || in->count != out->count || !qok(in) || !qok(out) || in->nscales || out->nscales)
@@ -405,6 +438,10 @@ static int load_ops(struct fb *b, size_t sg, struct graph *g, size_t codes, uint
         opt = table(b, ot, 4);
         o->stride_w = o->stride_h = o->dil_w = o->dil_h = o->depth_mult = 1;
         switch (o->code) {
+        case OP_ADD: o->act = u8f(b, opt, 0, 0); break;
+        case OP_AVG_POOL:
+            o->padding = u8f(b, opt, 0, 0); o->stride_w = (int)i32f(b, opt, 1, 0); o->stride_h = (int)i32f(b, opt, 2, 0);
+            o->filt_w = (int)i32f(b, opt, 3, 0); o->filt_h = (int)i32f(b, opt, 4, 0); o->act = u8f(b, opt, 5, 0); break;
         case OP_CONV:
             o->padding = u8f(b, opt, 0, 0); o->stride_w = (int)i32f(b, opt, 1, 0); o->stride_h = (int)i32f(b, opt, 2, 0);
             o->act = u8f(b, opt, 3, 0); o->dil_w = (int)i32f(b, opt, 4, 1); o->dil_h = (int)i32f(b, opt, 5, 1); break;
@@ -470,6 +507,42 @@ fail:
 }
 
 /* ---------------------------------------------------------------- running */
+
+static void add_op(struct graph *g, const struct op *o)
+{
+    const struct tensor *a = &g->t[o->in[0]], *b = &g->t[o->in[1]], *out = &g->t[o->out[0]];
+    const int8_t *xa = (const int8_t *)a->data, *xb = (const int8_t *)b->data; int8_t *y = (int8_t *)out->data;
+    int32_t ao = -a->zp, bo = -b->zp;
+    for (size_t k = 0; k < out->count; k++) {
+        int32_t sa = mbqm(((int32_t)xa[k] + ao) * (1 << 20), o->mult[0], o->shift[0]);
+        int32_t sb = mbqm(((int32_t)xb[k] + bo) * (1 << 20), o->mult[1], o->shift[1]);
+        int64_t v = (int64_t)mbqm(sa + sb, o->mult[2], o->shift[2]) + out->zp;
+        y[k] = (int8_t)(v < o->act_min ? o->act_min : v > o->act_max ? o->act_max : v);
+    }
+}
+
+static void avgpool(struct graph *g, const struct op *o)
+{
+    const struct tensor *in = &g->t[o->in[0]], *out = &g->t[o->out[0]];
+    const int8_t *x = (const int8_t *)in->data; int8_t *y = (int8_t *)out->data;
+    int N = in->dims[0], H = in->dims[1], W = in->dims[2], C = in->dims[3], OH = out->dims[1], OW = out->dims[2];
+    for (int n = 0; n < N; n++)
+        for (int oy = 0; oy < OH; oy++)
+            for (int ox = 0; ox < OW; ox++)
+                for (int c = 0; c < C; c++) {
+                    int iy0 = oy * o->stride_h - o->pad_h, ix0 = ox * o->stride_w - o->pad_w;
+                    int fy0 = iy0 < 0 ? -iy0 : 0, fx0 = ix0 < 0 ? -ix0 : 0;
+                    int fy1 = o->filt_h < H - iy0 ? o->filt_h : H - iy0, fx1 = o->filt_w < W - ix0 ? o->filt_w : W - ix0;
+                    int32_t acc = 0, cnt = 0;
+                    for (int fy = fy0; fy < fy1; fy++)
+                        for (int fx = fx0; fx < fx1; fx++) {
+                            acc += x[(((size_t)n * H + (iy0 + fy)) * W + (ix0 + fx)) * C + c]; cnt++;
+                        }
+                    int32_t v = cnt == 0 ? 0 : (acc > 0 ? (acc + cnt / 2) / cnt : (acc - cnt / 2) / cnt);
+                    v = v < o->act_min ? o->act_min : v > o->act_max ? o->act_max : v;
+                    y[(((size_t)n * OH + oy) * OW + ox) * C + c] = (int8_t)v;
+                }
+}
 
 static void conv(struct graph *g, const struct op *o)
 {
@@ -604,6 +677,8 @@ static int run_graph(struct mww_model *m, int gi)
     for (int i = 0; i < g->nops; i++) {
         struct op *o = &g->ops[i];
         switch (o->code) {
+        case OP_ADD: add_op(g, o); break;
+        case OP_AVG_POOL: avgpool(g, o); break;
         case OP_CONV: case OP_DWCONV: conv(g, o); break;
         case OP_FC: fully_connected(g, o); break;
         case OP_LOGISTIC: case OP_QUANTIZE: {
