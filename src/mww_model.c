@@ -322,7 +322,7 @@ static int prepare(struct mww_model *m, struct graph *g, struct op *o, char *err
         if (o->nin != 1 || o->nout != 1 || !(in = operand(g, o->in[0], T_INT8, 4)) || !(out = operand(g, o->out[0], T_INT8, 4))) FAIL("average pool: operands");
         if (in->dims[0] != out->dims[0] || in->dims[3] != out->dims[3]) FAIL("average pool: shapes");
         if (!qok(in) || !qok(out) || in->nscales || out->nscales) FAIL("average pool: quantization");
-        if (o->filt_w < 1 || o->filt_h < 1 || o->stride_w < 1 || o->stride_h < 1 || o->filt_w > 1024 || o->filt_h > 1024) FAIL("average pool: window");
+        if (o->filt_w < 1 || o->filt_h < 1 || o->stride_w < 1 || o->stride_h < 1 || o->filt_w > 1024 || o->filt_h > 1024 || o->stride_w > 1024 || o->stride_h > 1024) FAIL("average pool: window");
         int th = (out->dims[1] - 1) * o->stride_h + o->filt_h - in->dims[1], tw = (out->dims[2] - 1) * o->stride_w + o->filt_w - in->dims[2];
         o->pad_h = o->padding == 0 && th > 0 ? th / 2 : 0; o->pad_w = o->padding == 0 && tw > 0 ? tw / 2 : 0;
         act_range(o->act, out->scale, out->zp, -128, 127, &o->act_min, &o->act_max);
